@@ -1,0 +1,8 @@
+requests>=2.31.0
+shapely>=2.0.3
+pyproj>=3.6.1
+pillow>=10.3.0
+numpy>=1.26.4
+tqdm>=4.66.2
+overturemaps>=0.10.0
+pyarrow>=15.0.0

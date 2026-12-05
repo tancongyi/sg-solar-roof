@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+pipeline/.cache/
+
+# Node / Next.js
+web/node_modules/
+web/.next/
+web/out/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Large external/raw datasets (excluded from repo; keep web/public/data/*.geojson)
+web/asset/MasterPlan2019Buildinglayer.geojson
+
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
