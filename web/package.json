@@ -6,12 +6,17 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "copy-maplibre-worker": "node -e \"require('fs').copyFileSync('node_modules/maplibre-gl/dist/maplibre-gl-worker.mjs','public/maplibre-gl-worker.mjs')\"",
+    "postinstall": "npm run copy-maplibre-worker",
+    "predev": "npm run copy-maplibre-worker",
+    "prebuild": "npm run copy-maplibre-worker"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
-    "maplibre-gl": "^4.7.1",
-    "next": "^15.1.0",
+    "maplibre-gl": "^6.21.0",
+    "next": "^16.5.0",
+    "pmtiles": "^4.5.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },

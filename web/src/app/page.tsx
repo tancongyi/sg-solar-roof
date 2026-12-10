@@ -4,76 +4,87 @@ import { useEffect, useMemo, useState } from "react";
 import { FilterSidebar } from "@/components/FilterSidebar";
 import { RoofInspector } from "@/components/RoofInspector";
 import { SolarMap } from "@/components/SolarMap";
+import { hydrateIndexPayload, matchesRoofFilters } from "@/lib/filterRoofs";
 import type {
   BasemapMode,
-  RoofFeature,
-  RoofFeatureCollection,
+  MainlandIndexPayload,
+  MainlandMetadata,
   RoofFilterState,
+  RoofRecord,
 } from "@/types/roof";
 
 export default function HomePage() {
-  const [data, setData] = useState<RoofFeatureCollection | null>(null);
+  const [records, setRecords] = useState<RoofRecord[]>([]);
+  const [metadata, setMetadata] = useState<MainlandMetadata | null>(null);
+  const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [basemap, setBasemap] = useState<BasemapMode>("satellite");
-  const [selectedRoof, setSelectedRoof] = useState<RoofFeature | null>(null);
+  const [selectedRoof, setSelectedRoof] = useState<RoofRecord | null>(null);
   const [filters, setFilters] = useState<RoofFilterState>({
     search: "",
+    hdbMode: "all",
     solarStatus: "all",
-    subzone: "all",
+    region: "all",
+    planningArea: "all",
     buildingType: "all",
-    minAreaM2: 100,
-    minConfidence: 0.5,
+    minAreaM2: 50,
+    minConfidence: 0.25,
   });
 
   useEffect(() => {
-    fetch("/data/western_corridor_roofs.geojson")
+    fetch("/data/sg_mainland_index.json")
       .then((res) => {
-        if (!res.ok) {
-          return fetch("/data/tuas_pilot_roofs.geojson").then((fallback) => {
-            if (!fallback.ok) throw new Error(`HTTP ${res.status}`);
-            return fallback.json();
-          });
-        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       })
-      .then((json: RoofFeatureCollection) => setData(json))
-      .catch((err) => setError(`Failed to load roof dataset: ${err.message}`));
+      .then((payload: MainlandIndexPayload) => {
+        setMetadata(payload.metadata);
+        setRecords(hydrateIndexPayload(payload));
+        setLoading(false);
+      })
+      .catch((err) => {
+        setError(`Failed to load Mainland Singapore index: ${err.message}`);
+        setLoading(false);
+      });
   }, []);
 
-  const allFeatures = useMemo(() => data?.features ?? [], [data]);
+  const recordsById = useMemo(() => {
+    const map = new Map<string, RoofRecord>();
+    for (const r of records) {
+      map.set(r.id, r);
+    }
+    return map;
+  }, [records]);
 
-  const subzones = useMemo(() => {
+  const regions = useMemo(() => {
     const set = new Set<string>();
-    for (const f of allFeatures) {
-      if (f.properties.subzone) set.add(f.properties.subzone);
+    for (const r of records) {
+      if (r.region) set.add(r.region);
     }
     return Array.from(set).sort();
-  }, [allFeatures]);
+  }, [records]);
+
+  const planningAreas = useMemo(() => {
+    const set = new Set<string>();
+    for (const r of records) {
+      if (filters.region !== "all" && r.region !== filters.region) continue;
+      if (r.planning_area) set.add(r.planning_area);
+    }
+    return Array.from(set).sort();
+  }, [records, filters.region]);
 
   const buildingTypes = useMemo(() => {
-    const set = new Set(allFeatures.map((f) => f.properties.building_type));
+    const set = new Set<string>();
+    for (const r of records) {
+      if (r.building_type) set.add(r.building_type);
+    }
     return Array.from(set).sort();
-  }, [allFeatures]);
+  }, [records]);
 
-  const filteredFeatures = useMemo(() => {
+  const filteredRecords = useMemo(() => {
     const q = filters.search.trim().toLowerCase();
-    return allFeatures.filter((f) => {
-      const p = f.properties;
-      if (filters.solarStatus === "no_solar" && p.has_solar) return false;
-      if (filters.solarStatus === "has_solar" && !p.has_solar) return false;
-      if (filters.subzone !== "all" && p.subzone !== filters.subzone) return false;
-      if (filters.buildingType !== "all" && p.building_type !== filters.buildingType) {
-        return false;
-      }
-      if (p.roof_area_m2 < filters.minAreaM2) return false;
-      if (p.confidence < filters.minConfidence) return false;
-      if (q) {
-        const hay = `${p.building_name} ${p.address} ${p.postal_code} ${p.subzone ?? ""} ${p.building_type}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [allFeatures, filters]);
+    return records.filter((r) => matchesRoofFilters(r, filters, q));
+  }, [records, filters]);
 
   return (
     <main className="flex h-screen w-screen overflow-hidden bg-slate-950">
@@ -82,11 +93,12 @@ export default function HomePage() {
         onFiltersChange={setFilters}
         basemap={basemap}
         onBasemapChange={setBasemap}
-        filteredFeatures={filteredFeatures}
-        totalCount={allFeatures.length}
-        subzones={subzones}
+        filteredRecords={filteredRecords}
+        totalCount={records.length}
+        regions={regions}
+        planningAreas={planningAreas}
         buildingTypes={buildingTypes}
-        pilotName={data?.metadata?.pilot_name ?? "Western Industrial Corridor"}
+        pilotName={metadata?.pilot_name ?? "Mainland Singapore (All 5 Regions)"}
       />
 
       <div className="relative flex-1 h-full">
@@ -95,17 +107,18 @@ export default function HomePage() {
             {error}
           </div>
         )}
-        {!data && !error && (
+        {loading && !error && (
           <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950/70 text-sm text-slate-300">
-            Loading Western Industrial Corridor roof dataset...
+            Loading Mainland Singapore rooftop solar index...
           </div>
         )}
         <SolarMap
-          features={filteredFeatures}
+          recordsById={recordsById}
+          filteredRecords={filteredRecords}
+          filters={filters}
           selectedRoof={selectedRoof}
           onSelectRoof={setSelectedRoof}
           basemap={basemap}
-          activeSubzone={filters.subzone}
         />
         <RoofInspector roof={selectedRoof} onClose={() => setSelectedRoof(null)} />
       </div>

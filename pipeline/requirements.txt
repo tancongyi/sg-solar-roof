@@ -6,3 +6,6 @@ numpy>=1.26.4
 tqdm>=4.66.2
 overturemaps>=0.10.0
 pyarrow>=15.0.0
+ultralytics>=8.3.0
+pmtiles>=3.4.0
+duckdb>=1.1.0

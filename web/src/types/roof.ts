@@ -1,14 +1,14 @@
-export interface RoofProperties {
+export interface RoofRecord {
   id: string;
-  osm_id?: number;
-  source_dataset?: string;
-  source_record_id?: string;
   building_name: string;
   address: string;
   postal_code: string;
-  subzone?: string;
+  region: string;
+  planning_area: string;
   building_type: string;
-  height_m?: number | null;
+  is_hdb: boolean;
+  source_dataset: string;
+  height_m: number | null;
   centroid_lat: number;
   centroid_lon: number;
   roof_area_m2: number;
@@ -23,44 +23,36 @@ export interface RoofProperties {
   annual_co2_tons: number;
 }
 
-export type RoofGeometry =
-  | {
-      type: "Polygon";
-      coordinates: number[][][];
-    }
-  | {
-      type: "MultiPolygon";
-      coordinates: number[][][][];
-    };
-
-export interface RoofFeature {
-  type: "Feature";
-  geometry: RoofGeometry;
-  properties: RoofProperties;
+export interface MainlandMetadata {
+  pilot_name: string;
+  footprint_source: string;
+  detector: string;
+  bbox: number[];
+  generated_at: string;
+  total_buildings: number;
+  solar_installed_count: number;
+  unpaneled_leads_count: number;
+  hdb_count: number;
+  private_lead_potential_mwp: number;
+  total_lead_potential_mwp: number;
 }
 
-export interface RoofFeatureCollection {
-  type: "FeatureCollection";
-  metadata?: {
-    pilot_name: string;
-    footprint_source?: string;
-    bbox: number[];
-    generated_at: string;
-    total_buildings: number;
-    solar_installed_count: number;
-    unpaneled_leads_count: number;
-    total_lead_potential_mwp?: number;
-  };
-  features: RoofFeature[];
+export interface MainlandIndexPayload {
+  metadata: MainlandMetadata;
+  columns: string[];
+  rows: unknown[][];
 }
 
 export type SolarStatusFilter = "all" | "no_solar" | "has_solar";
+export type HdbFilterMode = "all" | "exclude_hdb" | "hdb_only";
 export type BasemapMode = "satellite" | "onemap";
 
 export interface RoofFilterState {
   search: string;
+  hdbMode: HdbFilterMode;
   solarStatus: SolarStatusFilter;
-  subzone: string;
+  region: string;
+  planningArea: string;
   buildingType: string;
   minAreaM2: number;
   minConfidence: number;

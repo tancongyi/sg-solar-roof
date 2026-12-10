@@ -1,173 +1,170 @@
-"""OneMap address/postal enrichment and Singapore solar potential sizing."""
+"""Bulk local Singapore address spatial join (Overture Maps) and category-aware solar sizing."""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import json
-import threading
+from pathlib import Path
 from typing import Any
 
-import requests
-from tqdm import tqdm
+import numpy as np
+import overturemaps
+import pyarrow.parquet as pq
+import shapely
+from shapely import STRtree
 
 from config import (
+    CACHE_DIR,
     CO2_KG_PER_KWH,
     COMMERCIAL_TARIFF_SGD_PER_KWH,
-    ONEMAP_API_TOKEN,
-    ONEMAP_CACHE_PATH,
-    ONEMAP_REVGEOCODE_URL,
-    ONEMAP_SEARCH_URL,
-    ONEMAP_WORKERS,
+    PILOT_BBOX,
     POWER_DENSITY_KWP_PER_M2,
     SPECIFIC_YIELD_KWH_PER_KWP,
-    USABLE_ROOF_RATIO,
+    USABLE_RATIO_COMMERCIAL_INDUSTRIAL,
+    USABLE_RATIO_HDB,
+    USABLE_RATIO_LANDED_RESIDENTIAL,
 )
-
-_thread_local = threading.local()
-
-
-def _get_session() -> requests.Session:
-    session = getattr(_thread_local, "session", None)
-    if session is None:
-        session = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=1)
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
-        _thread_local.session = session
-    return session
+from fetch_footprints import project_to_svy21
 
 
-class OneMapEnricher:
-    """Enrich roof coordinates with OneMap address and postal code (with disk cache)."""
+def _load_overture_sg_addresses(bbox: tuple[float, float, float, float] = PILOT_BBOX):
+    cpath: Path = CACHE_DIR / "overture_sg_addresses.parquet"
+    if cpath.exists():
+        table = pq.read_table(cpath)
+    else:
+        south, west, north, east = bbox
+        reader = overturemaps.record_batch_reader("address", bbox=(west, south, east, north))
+        if reader is None:
+            return None
+        table = reader.read_all()
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(table, cpath)
+    return table
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._cache: dict[str, dict[str, str]] = {}
-        if ONEMAP_CACHE_PATH.exists():
-            with open(ONEMAP_CACHE_PATH, "r", encoding="utf-8") as f:
-                self._cache = json.load(f)
 
-    def save(self) -> None:
-        ONEMAP_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with self._lock:
-            payload = dict(self._cache)
-        with open(ONEMAP_CACHE_PATH, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
+def enrich_buildings_with_addresses(
+    buildings: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float] = PILOT_BBOX,
+    max_nearest_dist_m: float = 28.0,
+) -> None:
+    """
+    Spatially join Singapore Overture address points onto building footprints in-place.
+    Populates `address`, `postal_code`, and fills missing `building_name` from address `unit`.
+    """
+    table = _load_overture_sg_addresses(bbox)
+    if table is None or table.num_rows == 0:
+        for b in buildings:
+            b.setdefault("address", b["planning_area"])
+            b.setdefault("postal_code", "")
+        return
 
-    def lookup(
-        self,
-        building_id: str,
-        lat: float,
-        lon: float,
-        fallback_name: str = "",
-        fallback_address: str = "",
-        fallback_postal: str = "",
-    ) -> dict[str, str]:
-        with self._lock:
-            if building_id in self._cache:
-                return self._cache[building_id]
+    countries = table["country"].to_pylist()
+    numbers = table["number"].to_pylist()
+    streets = table["street"].to_pylist()
+    units = table["unit"].to_pylist()
+    postcodes = table["postcode"].to_pylist()
+    addr_geoms = shapely.from_wkb(table["geometry"].to_numpy())
 
-        result = {
-            "building_name": fallback_name,
-            "address": fallback_address,
-            "postal_code": fallback_postal,
-        }
+    sg_indices = [
+        i for i, c in enumerate(countries)
+        if c == "SG" and addr_geoms[i] is not None and not addr_geoms[i].is_empty
+    ]
+    print(f"      Loaded {len(sg_indices):,} Singapore address points from Overture Maps.")
 
-        session = _get_session()
-        try:
-            if ONEMAP_API_TOKEN:
-                resp = session.get(
-                    ONEMAP_REVGEOCODE_URL,
-                    params={"location": f"{lat},{lon}", "buffer": 40, "addressType": "All"},
-                    headers={"Authorization": ONEMAP_API_TOKEN},
-                    timeout=8,
-                )
-                if resp.ok:
-                    info = resp.json().get("GeocodeInfo", [])
-                    if info:
-                        top = info[0]
-                        result["building_name"] = top.get("BUILDINGNAME", "") or fallback_name
-                        blk = top.get("BLOCK", "")
-                        road = top.get("ROAD", "")
-                        result["address"] = " ".join(p for p in [blk, road] if p).strip() or fallback_address
-                        result["postal_code"] = top.get("POSTALCODE", "") or fallback_postal
-            elif fallback_postal or fallback_address or fallback_name:
-                query = fallback_postal or fallback_address or fallback_name
-                resp = session.get(
-                    ONEMAP_SEARCH_URL,
-                    params={"searchVal": query, "returnGeom": "N", "getAddrDetails": "Y"},
-                    timeout=8,
-                )
-                if resp.ok:
-                    results = resp.json().get("results", [])
-                    if results:
-                        top = results[0]
-                        bname = top.get("BUILDING", "")
-                        if bname and bname != "NIL":
-                            result["building_name"] = bname
-                        addr = top.get("ADDRESS", "")
-                        if addr and addr != "NIL":
-                            result["address"] = addr
-                        postal = top.get("POSTAL", "")
-                        if postal and postal != "NIL":
-                            result["postal_code"] = postal
-        except requests.RequestException:
-            pass
+    pts_wgs84 = addr_geoms[sg_indices]
+    pts_svy21 = project_to_svy21(pts_wgs84)
 
-        with self._lock:
-            self._cache[building_id] = result
-        return result
+    addr_records: list[tuple[str, str, str]] = []
+    for raw_i in sg_indices:
+        num = (str(numbers[raw_i]).strip() if numbers[raw_i] else "")
+        if num == "NIL":
+            num = ""
+        st = (str(streets[raw_i]).strip() if streets[raw_i] else "")
+        if st == "NIL":
+            st = ""
+        full_addr = " ".join(p for p in [num, st] if p).title()
 
-    def prefetch_buildings(
-        self,
-        buildings: list[dict[str, Any]],
-        max_workers: int = ONEMAP_WORKERS,
-    ) -> None:
-        """Concurrently enrich buildings that require network calls to OneMap."""
-        to_query = []
-        with self._lock:
-            for b in buildings:
-                if b["id"] in self._cache:
-                    continue
-                if ONEMAP_API_TOKEN or b["postal_code"] or b["address"] or b["building_name"]:
-                    to_query.append(b)
+        unit_val = (str(units[raw_i]).strip() if units[raw_i] else "")
+        if unit_val in {"NIL", "NULL", "NONE"}:
+            unit_val = ""
+        else:
+            unit_val = unit_val.title()
+
+        pc = (str(postcodes[raw_i]).strip() if postcodes[raw_i] else "")
+        if pc in {"NIL", "NULL", "NONE"}:
+            pc = ""
+        addr_records.append((full_addr, pc, unit_val))
+
+    # Project building polygons to SVY21 meters for exact point-in-polygon + 28m nearest match
+    bldg_polys_wgs84 = np.array([b["polygon"] for b in buildings], dtype=object)
+    bldg_polys_svy21 = project_to_svy21(bldg_polys_wgs84)
+
+    addr_tree = STRtree(pts_svy21)
+
+    # Step A: Exact point-inside-polygon match
+    matched_addr_idx = np.full(len(buildings), -1, dtype=np.int32)
+    b_hits, a_hits = addr_tree.query(bldg_polys_svy21, predicate="intersects")
+    for bi, ai in zip(b_hits, a_hits):
+        if matched_addr_idx[bi] == -1:
+            matched_addr_idx[bi] = ai
+        else:
+            # Prefer record that has both postal code and building unit name
+            cur_a, cur_p, cur_u = addr_records[matched_addr_idx[bi]]
+            new_a, new_p, new_u = addr_records[ai]
+            if (bool(new_p) and not bool(cur_p)) or (bool(new_u) and not bool(cur_u)):
+                matched_addr_idx[bi] = ai
+
+    # Step B: Nearest address within 28m for buildings without an interior address point
+    unmatched_b = np.nonzero(matched_addr_idx == -1)[0]
+    if len(unmatched_b) > 0:
+        near_b, near_a = addr_tree.query_nearest(
+            bldg_polys_svy21[unmatched_b],
+            max_distance=max_nearest_dist_m,
+            all_matches=False,
+        )
+        for local_bi, ai in zip(near_b, near_a):
+            matched_addr_idx[unmatched_b[local_bi]] = ai
+
+    matched_count = int(np.sum(matched_addr_idx >= 0))
+    print(f"      Matched street/postal addresses onto {matched_count:,} / {len(buildings):,} roofs ({matched_count * 100.0 / max(1, len(buildings)):.1f}%).")
+
+    for i, b in enumerate(buildings):
+        ai = int(matched_addr_idx[i])
+        pa = b["planning_area"]
+        short_id = b["id"][:8].upper()
+        if ai >= 0:
+            full_addr, pc, unit_val = addr_records[ai]
+            b["address"] = full_addr or pa
+            b["postal_code"] = pc
+            if not b["building_name"]:
+                if unit_val:
+                    b["building_name"] = unit_val
+                elif full_addr:
+                    b["building_name"] = f"Blk {full_addr}" if b["is_hdb"] else full_addr
                 else:
-                    self._cache[b["id"]] = {
-                        "building_name": "",
-                        "address": "",
-                        "postal_code": "",
-                    }
-
-        if not to_query:
-            return
-
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [
-                pool.submit(
-                    self.lookup,
-                    b["id"],
-                    b["centroid"][0],
-                    b["centroid"][1],
-                    b["building_name"],
-                    b["address"],
-                    b["postal_code"],
-                )
-                for b in to_query
-            ]
-            for _ in tqdm(as_completed(futures), total=len(futures), desc="Enriching addresses"):
-                pass
-        self.save()
+                    b["building_name"] = f"{pa} #{short_id}"
+        else:
+            b["address"] = pa
+            b["postal_code"] = ""
+            if not b["building_name"]:
+                b["building_name"] = f"{pa} #{short_id}"
 
 
-def compute_solar_potential(roof_area_m2: float) -> dict[str, Any]:
-    """Compute Singapore commercial/industrial rooftop solar sizing metrics."""
-    usable_area_m2 = round(roof_area_m2 * USABLE_ROOF_RATIO, 1)
+def compute_solar_potential(roof_area_m2: float, building_type: str, is_hdb: bool) -> dict[str, Any]:
+    """Compute Singapore solar sizing metrics with building-category-specific usable ratios."""
+    if is_hdb or building_type == "HDB":
+        usable_ratio = USABLE_RATIO_HDB
+    elif building_type in {"Landed Residential", "Private Condo / Apt"}:
+        usable_ratio = USABLE_RATIO_LANDED_RESIDENTIAL
+    else:
+        usable_ratio = USABLE_RATIO_COMMERCIAL_INDUSTRIAL
+
+    usable_area_m2 = round(roof_area_m2 * usable_ratio, 1)
     potential_kwp = round(usable_area_m2 * POWER_DENSITY_KWP_PER_M2, 1)
     annual_kwh = round(potential_kwp * SPECIFIC_YIELD_KWH_PER_KWP)
     annual_savings_sgd = round(annual_kwh * COMMERCIAL_TARIFF_SGD_PER_KWH)
     annual_co2_tons = round((annual_kwh * CO2_KG_PER_KWH) / 1000.0, 1)
 
     return {
+        "usable_ratio": usable_ratio,
         "usable_area_m2": usable_area_m2,
         "potential_kwp": potential_kwp,
         "annual_kwh": annual_kwh,

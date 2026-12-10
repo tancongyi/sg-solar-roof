@@ -29,3 +29,6 @@ web/asset/MasterPlan2019Buildinglayer.geojson
 Thumbs.db
 .vscode/
 .idea/
+
+# Copied from node_modules by the copy-maplibre-worker script
+web/public/maplibre-gl-worker.mjs
